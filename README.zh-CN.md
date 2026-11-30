@@ -87,6 +87,8 @@ wb "用 Python 写一个支持泛型的 LRU 缓存"
 | `workbuddy logout` | 注销服务端会话并删除本地 CLI 凭据 |
 | `workbuddy status` / `whoami` | 查看当前 CLI 登录状态、Token 过期时间及桌面端 WBIPC 状态 |
 | `workbuddy models` / `-l` | 从服务端实时扫描可用模型（支持 `--all`、`--json`、`--static`） |
+| `workbuddy usage` / `credits` | 按类别显示剩余积分和今日签到状态（支持 `--json`） |
+| `workbuddy checkin` | 领取今日签到积分，等同桌面端的签到按钮 |
 | `workbuddy sessions` | 列出本 CLI 保存的对话 |
 | `workbuddy continue` / `-c` | 继续当前目录里最近的一条对话 |
 | `workbuddy resume [id]` / `-r` | 按 id 继续某一条；省略 id 时列出对话 |
@@ -190,7 +192,7 @@ T3 Code 会把本地 ACP 代理拉成子进程，用换行分隔的 JSON-RPC 走
 └─────────────────┘   HMAC-SHA256 Handshake + JSON-RPC   └────────────────────────┘
 ```
 
-1. **独立直连模式**：`workbuddy login` 通过外部链接授权轮询获取 Token 与账号信息，以 `0600` 权限保存在 `~/.workbuddy-cli/auth.json`（与桌面端配置完全隔离）。模型列表优先读 `GET /v3/config`（CLI 代理声明的目录），失败再回退 `/v2/enterprises/.../models`。对话走 `/v2/chat/completions`：只发流式、补上 system 开头、同一条已保存会话共用一个会话 id，同一次提问的工具往返共用一个轮次 id。已知的「未批准渠道」开场白会先改写；若仍被拒绝，再把 system 挪进用户消息重试一次。Token 临期，或登录态已超过一天，会在下次请求前刷新；同一时刻的并发请求共用这一次刷新。带有其他业务错误码的 `401` 不会拿去换票。登录返回的企业域名会作为接口地址，并带上 `X-Domain` 与企业 ID。已登录请求的 `User-Agent` 使用官方 CLI 的 `WorkBuddy/5.9.3 WorkBuddy/5.9.3 CLI/2.165.0`，可用环境变量 `WORKBUDDY_USER_AGENT` 整体替换。较长的请求体会 gzip。终端对话按流式输出。
+1. **独立直连模式**：`workbuddy login` 通过外部链接授权轮询获取 Token 与账号信息，以 `0600` 权限保存在 `~/.workbuddy-cli/auth.json`（与桌面端配置完全隔离）。模型列表优先读 `GET /v3/config`（CLI 代理声明的目录），失败再回退 `/v2/enterprises/.../models`。对话走 `/v2/chat/completions`：只发流式、补上 system 开头、同一条已保存会话共用一个会话 id，同一次提问的工具往返共用一个轮次 id。已知的「未批准渠道」开场白会先改写；若仍被拒绝，再把 system 挪进用户消息重试一次。Token 临期，或签发已超过一天，会在下次请求前刷新（与桌面端每次启动都续期一致），常用的登录态因此不会过期。提前刷新失败时继续用当前 Token，并等待后再试（1 分钟起翻倍，最长 30 分钟）。多个进程之间用锁文件串行刷新，其他进程已存下的新 Token 会直接沿用，不会重复消耗 refresh token。带有其他业务错误码的 `401` 不会拿去换票。登录返回的企业域名会作为接口地址，并带上 `X-Domain` 与企业 ID。已登录请求的 `User-Agent` 使用官方 CLI 的 `WorkBuddy/5.9.3 WorkBuddy/5.9.3 CLI/2.165.0`，可用环境变量 `WORKBUDDY_USER_AGENT` 整体替换。对话还会带上桌面客户端的归属头（`X-Product`、`X-IDE-*`、`X-Agent-*`、`X-Stainless-*`），WorkBuddy 用量明细里的「使用端」因此记为 WorkBuddy。模型返回的思考签名（`extra_fields`）随该轮保存，下一轮原样带回；若被拒（11159）则去掉签名重发。被安全过滤替换成固定拒答（`content_filter`）的回复会报错，而不是当作回答。较长的请求体会 gzip。终端对话按流式输出。
 2. **WBIPC 桌面端回退**：若未执行 `workbuddy login`，CLI 会自动检测 `~/.workbuddy/wbipc/endpoint.json`，通过 HMAC-SHA256 握手经桌面端 `wb.request` 管线代理请求。
 
 ---

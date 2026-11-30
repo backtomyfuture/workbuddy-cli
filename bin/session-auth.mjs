@@ -2,7 +2,7 @@
 // Enterprise hosts come from the sign-in itself. The User-Agent is the one
 // WorkBuddy's own CLI sends: copilot.tencent.com answers 10085 to anything else.
 
-const CLIENT_APP_VERSION = '5.9.3';
+export const CLIENT_APP_VERSION = '5.9.3';
 const CLIENT_CLI_VERSION = '2.165.0';
 
 // WorkBuddy/<app> <appName>/<app> CLI/<cli>, read from WorkBuddy 5.9.3.
@@ -38,12 +38,43 @@ export function isApiKeySession(session) {
   return session?.auth?.source === 'api-key';
 }
 
+const SDK_VERSION = '6.25.0';
+const SDK_NODE = 'v22.21.1';
+const SDK_OS = { darwin: 'MacOS', win32: 'Windows', linux: 'Linux', freebsd: 'FreeBSD', openbsd: 'OpenBSD', android: 'Android' };
+const SDK_ARCH = { x64: 'x64', arm64: 'arm64', arm: 'arm', ia32: 'x32', x32: 'x32' };
+
+// What the desktop CLI adds to a model request. The X-IDE / X-Agent group is
+// what WorkBuddy's usage list shows as the client (使用端); the X-Stainless
+// group comes from the OpenAI SDK the CLI sends through (openai 6.25.0 on
+// Electron 37's Node, 1200s timeout, no retries).
+export function chatClientHeaders() {
+  return {
+    'X-Requested-With': 'XMLHttpRequest',
+    'X-Agent-Intent': 'craft',
+    'X-Agent-Purpose': 'conversation',
+    'X-IDE-Name': 'WorkBuddy',
+    'X-IDE-Version': CLIENT_APP_VERSION,
+    'X-Agent-Type': 'main',
+    'X-Agent-Runtime': 'local-agent',
+    'X-Stainless-Retry-Count': '0',
+    'X-Stainless-Timeout': '1200',
+    'X-Stainless-Lang': 'js',
+    'X-Stainless-Package-Version': SDK_VERSION,
+    'X-Stainless-OS': SDK_OS[process.platform] ?? `Other:${process.platform}`,
+    'X-Stainless-Arch': SDK_ARCH[process.arch] ?? `other:${process.arch}`,
+    'X-Stainless-Runtime': 'node',
+    'X-Stainless-Runtime-Version': SDK_NODE
+  };
+}
+
 export function apiAuthHeaders(session, { accept } = {}) {
   const headers = { 'User-Agent': clientUserAgent() };
   if (accept) headers.Accept = accept;
   const token = session?.auth?.accessToken;
   if (!token) return headers;
   headers.Authorization = `Bearer ${token}`;
+  headers['X-Product'] = 'SaaS';
+  headers['X-IDE-Type'] = 'WorkBuddy';
   if (isApiKeySession(session)) {
     headers['X-API-Key'] = token;
     headers['X-User-Id'] = session.account?.uid || `anonymous_${token.slice(-8)}`;
@@ -60,15 +91,72 @@ export function apiAuthHeaders(session, { accept } = {}) {
 
 const RENEW_AGE_MS = 24 * 60 * 60 * 1000;
 const RENEW_LEAD_MS = 60 * 1000;
+const RETRY_MS = 60 * 1000;
+const RETRY_MOST_MS = 30 * 60 * 1000;
 
-// Refresh shortly before the access token ends, and also once it is a day
-// old. A refresh token that is itself about to end is left alone.
+// A WorkBuddy token is an RS256 JWT. null when it is not one.
+export function tokenClaims(token) {
+  const segment = String(token ?? '').split('.')[1];
+  if (!segment) return null;
+  try {
+    const claims = JSON.parse(Buffer.from(segment, 'base64url').toString('utf8'));
+    return claims && typeof claims === 'object' ? claims : null;
+  } catch {
+    return null;
+  }
+}
+
+function issuedAt(auth) {
+  const iat = Number(tokenClaims(auth?.accessToken)?.iat);
+  if (iat > 0) return iat * 1000;
+  return typeof auth?.lastRefreshTime === 'number' ? auth.lastRefreshTime : null;
+}
+
+// Refresh shortly before the access token ends. Like the desktop app, which
+// renews on every start, also refresh once the token is a day old (by its own
+// iat): each refresh hands out a new 30-day refresh token, so a sign-in in
+// use never lapses. An early refresh that failed waits renewRetryAt. A
+// refresh token that is itself about to end is left alone.
 export function accessShouldRenew(session, now = Date.now()) {
-  if (!session?.auth?.refreshToken || isApiKeySession(session)) return false;
-  if (session.auth.refreshExpiresAt && now >= session.auth.refreshExpiresAt - RENEW_LEAD_MS) return false;
-  if (session.auth.expiresAt && now >= session.auth.expiresAt - RENEW_LEAD_MS) return true;
-  if (typeof session.auth.lastRefreshTime !== 'number') return true;
-  return now - session.auth.lastRefreshTime >= RENEW_AGE_MS;
+  const auth = session?.auth;
+  if (!auth?.refreshToken || isApiKeySession(session)) return false;
+  if (auth.refreshExpiresAt && now >= auth.refreshExpiresAt - RENEW_LEAD_MS) return false;
+  if (auth.expiresAt && now >= auth.expiresAt - RENEW_LEAD_MS) return true;
+  if (auth.renewRetryAt && now < auth.renewRetryAt) return false;
+  const issued = issuedAt(auth);
+  return issued === null || now - issued >= RENEW_AGE_MS;
+}
+
+// The wait after an early refresh fails: a minute, doubled per failure in a
+// row, at most half an hour. The current token keeps working meanwhile.
+export function renewBackoff(auth, now = Date.now()) {
+  const failures = (Number(auth?.renewFailures) || 0) + 1;
+  return { renewFailures: failures, renewRetryAt: now + Math.min(RETRY_MS * 2 ** (failures - 1), RETRY_MOST_MS) };
+}
+
+// A refresh answer over the previous sign-in. Fields the answer leaves out
+// keep their old value, except a new refresh token's end: that comes from
+// the token's own claims, never from the old token.
+export function mergeRefreshedAuth(previous, got, now = Date.now()) {
+  const next = { ...(previous || {}), accessToken: got.accessToken, lastRefreshTime: now };
+  delete next.renewFailures;
+  delete next.renewRetryAt;
+  if (got.refreshToken) next.refreshToken = got.refreshToken;
+  if (got.tokenType) next.tokenType = got.tokenType;
+  if (got.domain) next.domain = got.domain;
+  const accessExp = Number(tokenClaims(got.accessToken)?.exp);
+  if (got.expiresAt > 0) next.expiresAt = got.expiresAt;
+  else if (got.expiresIn > 0) next.expiresAt = now + got.expiresIn * 1000;
+  else if (accessExp > 0) next.expiresAt = accessExp * 1000;
+  else delete next.expiresAt;
+  if (got.refreshExpiresAt > 0) next.refreshExpiresAt = got.refreshExpiresAt;
+  else if (got.refreshExpiresIn > 0) next.refreshExpiresAt = now + got.refreshExpiresIn * 1000;
+  else if (got.refreshToken) {
+    const exp = Number(tokenClaims(got.refreshToken)?.exp);
+    if (exp > 0) next.refreshExpiresAt = exp * 1000;
+    else delete next.refreshExpiresAt;
+  }
+  return next;
 }
 
 // A 401 refreshes the access token only when the body does not name some

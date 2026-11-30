@@ -476,34 +476,119 @@ export function isChannelRefusal(raw) {
   }
 }
 
-export function explainChatError(status, raw) {
-  let code;
-  let msg = '';
-  try {
-    const body = JSON.parse(String(raw || ''));
-    code = body?.code ?? body?.error?.code;
-    msg = body?.msg || body?.message || body?.error?.message || '';
-  } catch {
-    msg = String(raw || '').trim();
+// The line WorkBuddy's safety filter puts in a reply it ends with
+// finish_reason "content_filter" (sent with a newline on each side).
+const FILTER_SAYS = ["Sorry, I can't respond to this question."];
+
+// Whether text said so far may still be the filter's line.
+function mayBeFilterLine(text) {
+  const said = String(text || '').replace(/’/g, "'").trim();
+  return FILTER_SAYS.some(line => line.startsWith(said));
+}
+
+// WorkBuddy signs a model's thinking in delta.extra_fields
+// ({reasoning_detail: {content_signature, text}, _meta}). Its client merges
+// the chunks one level deep and sends the result back on that assistant
+// message next turn.
+function mergeExtraFields(previous, incoming) {
+  const isRecord = value => value && typeof value === 'object' && !Array.isArray(value);
+  if (!isRecord(incoming)) return isRecord(previous) ? previous : undefined;
+  const merged = isRecord(previous) ? { ...previous } : {};
+  for (const [key, next] of Object.entries(incoming)) {
+    const current = merged[key];
+    merged[key] = isRecord(current) && isRecord(next) ? { ...current, ...next } : next;
   }
-  const detail = [code !== undefined && code !== null && code !== '' ? `code ${code}` : '', msg].filter(Boolean).join(' ');
+  return Object.keys(merged).length > 0 ? merged : undefined;
+}
+
+// 11159: a thinking signature WorkBuddy does not take for this conversation.
+const BAD_SIGNATURE = /thinking_signature_invalid|invalid\s+`?signature`?\s+in\s+`?thinking|block is bound to a different conversation|"internal_code"\s*:\s*"?11159/i;
+
+export function isBadSignature(raw) {
+  return BAD_SIGNATURE.test(String(raw || ''));
+}
+
+// Assistant messages without the signatures they carried. A transcript whose
+// signatures WorkBuddy refused is saved this way, so later turns do not pay
+// for the refusal again.
+export function withoutSignatures(messages) {
+  return messages.map(message => {
+    if (message?.role !== 'assistant' || message.extra_fields === undefined) return message;
+    const { extra_fields: _dropped, ...rest } = message;
+    return rest;
+  });
+}
+
+// The chat without the signatures it carried back, or null when it had none.
+export function withoutExtraFields(payload) {
+  if (!payload?.messages?.some(message => message?.role === 'assistant' && message.extra_fields !== undefined)) return null;
+  return { ...payload, messages: withoutSignatures(payload.messages) };
+}
+
+function clip(value, max = 300) {
+  const text = String(value).trim().replace(/\s+/g, ' ');
+  return text.length > max ? `${text.slice(0, max)}…` : text;
+}
+
+// WorkBuddy words an error several ways: {code, msg, displayMsg, extError,
+// requestId}, {error: {code, internal_code, message}}, or {code, error:
+// "11158:…"}. The inner code says what happened; extError carries the model
+// provider's own message and the param it names.
+function errorFacts(raw) {
+  let body;
+  try {
+    body = JSON.parse(String(raw || ''));
+  } catch {
+    return { codes: [], code: undefined, msg: String(raw || '').trim(), extras: [], requestId: '' };
+  }
+  const inner = body?.error && typeof body.error === 'object' ? body.error : null;
+  const stringCode = typeof body?.error === 'string' ? body.error.match(/^(\d{5}):/)?.[1] : undefined;
+  const codes = [inner?.internal_code, stringCode, body?.data?.code, inner?.code, body?.code]
+    .filter(value => value !== undefined && value !== null && value !== '')
+    .map(Number);
+  const code = inner?.internal_code ?? stringCode ?? body?.code ?? inner?.code;
+  const msg = String(inner?.message || body?.msg || body?.message || (typeof body?.error === 'string' ? body.error : '') || body?.displayMsg || '');
+  const extras = [];
+  if (typeof body?.displayMsg === 'string' && body.displayMsg.trim() && !msg.includes(body.displayMsg.trim())) extras.push(clip(body.displayMsg));
+  const ext = body?.extError && typeof body.extError === 'object' ? body.extError : null;
+  if (typeof ext?.message === 'string' && ext.message.trim() && !msg.toLowerCase().includes(ext.message.trim().toLowerCase())) extras.push(clip(ext.message));
+  if (typeof ext?.param === 'string' && ext.param.trim()) extras.push(`param ${clip(ext.param)}`);
+  const requestId = [body?.requestId, body?.request_id, inner?.requestId, inner?.request_id]
+    .find(id => typeof id === 'string' && id) || '';
+  return { codes, code, msg, extras, requestId };
+}
+
+export function explainChatError(status, raw) {
+  const { codes, code, msg, extras, requestId } = errorFacts(raw);
+  const has = value => codes.includes(value);
+  const said = [msg, ...extras].filter(Boolean).join('；');
+  const detail = [code !== undefined && code !== null && code !== '' ? `code ${code}` : '', said].filter(Boolean).join(' ');
   let hint = '';
-  const blob = `${code || ''} ${msg}`;
-  if (Number(code) === 11128 || /unapproved channel/i.test(blob)) {
+  const blob = said;
+  if (isBadSignature(raw)) {
+    hint = '思考签名不属于这段对话。';
+  } else if (has(11128) || /unapproved channel/i.test(blob)) {
     hint = '系统或助手消息里有 WorkBuddy 拒绝的其他客户端开场白。';
   } else if (/first message is not system/i.test(blob)) {
     hint = '对话的第一条必须是 system 消息。';
-  } else if (Number(code) === 11101 || /non-stream/i.test(blob)) {
+  } else if (has(11101) || /non-stream/i.test(blob)) {
     hint = '这个接口只接受流式请求。';
-  } else if (Number(code) === 10085) {
+  } else if (has(10085)) {
     hint = '网关没有接受这次请求。';
-  } else if (Number(code) === 11133 || /invalid request parameters/i.test(blob)) {
+  } else if (has(11133) || /invalid request parameters/i.test(blob)) {
     hint = '模型没有接受这次请求参数，常见原因是工具定义。';
   } else if (/prompt is too long|context_length|maximum context/i.test(blob)) {
     hint = '上下文超过模型上限。';
+  } else if (has(11140) || /restricted due to unusual activity|账号存在异常行为/i.test(blob)) {
+    hint = 'WorkBuddy 因异常活动限制了这个账号。重新登录或换模型都解除不了，请在 WorkBuddy 桌面端「提交反馈」申诉。';
+  } else if (has(14018) || /credits exhausted|额度已用尽/i.test(blob)) {
+    hint = '积分已用尽。WorkBuddy 要求账号有可用积分包，免费模型也一样；运行 "workbuddy usage" 查看余额。';
+  } else if (status === 429 || /frequency limit|将在.*重置/i.test(blob)) {
+    hint = '这个模型的用量窗口已满，按提示的时间重置；现在可以先换个模型。';
   }
   const head = `HTTP ${status}${detail ? `: ${detail}` : ''}`;
-  return hint ? `${head}。${hint}` : head;
+  const id = requestId ? `（requestId ${requestId}）` : '';
+  return hint ? `${head}${id}。${hint}` : `${head}${id}`;
 }
 
 export function restoreToolNames(completion, names) {
@@ -548,4 +633,135 @@ export function modelsFromProductConfig(payload, { includeAll = false } = {}) {
     const tags = Array.isArray(model.tags) ? model.tags.map(String) : [];
     return !tags.some(tag => tag === 'text-to-image' || MEDIA_TAG.test(tag));
   });
+}
+
+// Read a streamed chat: text, reasoning, tool calls, the finish reason and the
+// merged thinking signature. A reply the safety filter replaced with its
+// canned line is an error, not an answer.
+export function createSseAccumulator(onDelta, onReasoning) {
+  let text = '';
+  let reasoning = '';
+  let raw = '';
+  let extraFields;
+  let finishReason = null;
+  // Text that may still be the safety filter's canned refusal is held back
+  // until it either goes past that line or the reply ends.
+  let held = '';
+  let holding = true;
+  const toolCalls = new Map();
+
+  const emitText = chunk => {
+    text += chunk;
+    if (!holding) {
+      onDelta?.(chunk);
+      return;
+    }
+    held += chunk;
+    if (mayBeFilterLine(text)) return;
+    holding = false;
+    onDelta?.(held);
+    held = '';
+  };
+
+  const emitReasoning = source => {
+    const thought = typeof source?.reasoning_content === 'string' && source.reasoning_content
+      ? source.reasoning_content
+      : typeof source?.reasoning === 'string' ? source.reasoning : '';
+    if (!thought) return;
+    reasoning += thought;
+    onReasoning?.(thought);
+  };
+
+  const absorbExtra = source => {
+    if (source?.extra_fields && typeof source.extra_fields === 'object') {
+      extraFields = mergeExtraFields(extraFields, source.extra_fields);
+    }
+  };
+
+  const absorbMessage = message => {
+    if (!message) return;
+    if (message.content) emitText(message.content);
+    emitReasoning(message);
+    absorbExtra(message);
+    for (const call of message.tool_calls || []) {
+      const idx = call.index ?? toolCalls.size;
+      toolCalls.set(idx, {
+        id: call.id || `call_${idx}`,
+        name: call.function?.name || '',
+        arguments: call.function?.arguments || ''
+      });
+    }
+  };
+
+  return {
+    pushLine(line) {
+      raw += `${line}\n`;
+      const trimmed = line.trim();
+      if (!trimmed.startsWith('data:')) return;
+      const dataStr = trimmed.slice(5).trim();
+      if (!dataStr || dataStr === '[DONE]') return;
+      let parsed;
+      try {
+        parsed = JSON.parse(dataStr);
+      } catch {
+        return;
+      }
+      if (parsed.error) {
+        const message = parsed.error.message || parsed.error.msg || JSON.stringify(parsed.error);
+        throw new Error(message);
+      }
+      const choice = parsed.choices?.find(item => (item?.index ?? 0) === 0);
+      if (choice?.finish_reason) finishReason = choice.finish_reason;
+      const delta = choice?.delta;
+      if (delta?.content) emitText(delta.content);
+      emitReasoning(delta);
+      absorbExtra(delta);
+      for (const call of delta?.tool_calls || []) {
+        const idx = call.index ?? 0;
+        const current = toolCalls.get(idx) || { id: '', name: '', arguments: '' };
+        if (call.id) current.id = call.id;
+        if (call.function?.name) current.name += call.function.name;
+        if (call.function?.arguments) current.arguments += call.function.arguments;
+        toolCalls.set(idx, current);
+      }
+      if (!delta && choice?.message) absorbMessage(choice.message);
+    },
+    finish() {
+      if (!text && toolCalls.size === 0) {
+        const body = raw.trim();
+        if (body.startsWith('{')) {
+          try {
+            const parsed = JSON.parse(body);
+            const choice = parsed.choices?.[0];
+            if (choice?.finish_reason) finishReason = choice.finish_reason;
+            absorbMessage(choice?.message);
+          } catch {}
+        }
+      }
+      const calls = [...toolCalls.values()].filter(call => call.name);
+      if (finishReason === 'content_filter' && !calls.length && mayBeFilterLine(text)) {
+        throw new Error('WorkBuddy 的安全过滤拒绝了这次回答（finish_reason: content_filter）。换个说法或换个模型再试。');
+      }
+      if (held) onDelta?.(held);
+      held = '';
+      holding = false;
+      const completion = {
+        text,
+        reasoning,
+        toolCalls: calls.map((call, index) => ({
+          ...call,
+          id: call.id || `call_${index}`
+        }))
+      };
+      if (finishReason) completion.finishReason = finishReason;
+      if (extraFields) completion.extraFields = extraFields;
+      return completion;
+    }
+  };
+}
+
+export function parseSseCompletion(raw) {
+  const acc = createSseAccumulator();
+  for (const line of String(raw || '').split(/\n/)) acc.pushLine(line);
+  return acc.finish();
 }

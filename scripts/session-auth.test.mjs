@@ -7,6 +7,8 @@ import {
   clientUserAgent,
   enterpriseHost,
   isApiKeySession,
+  mergeRefreshedAuth,
+  renewBackoff,
   shouldRefreshAccessToken
 } from '../bin/session-auth.mjs';
 
@@ -87,4 +89,39 @@ test('token expiry refreshes, a named product error does not', () => {
   assert.equal(shouldRefreshAccessToken(401, '', ''), true);
   assert.equal(shouldRefreshAccessToken(401, '', '{"code":11128,"msg":"refused"}'), false);
   assert.equal(shouldRefreshAccessToken(403, '', ''), false);
+});
+
+const jwt = claims => `h.${Buffer.from(JSON.stringify(claims)).toString('base64url')}.s`;
+
+test('a token renews a day after it was issued; a failed early renewal waits', () => {
+  const day = 24 * 60 * 60 * 1000;
+  const now = Date.UTC(2026, 10, 28);
+  const auth = { refreshToken: 'refresh', lastRefreshTime: now - 1000, expiresAt: now + 20 * day };
+  const young = { ...auth, accessToken: jwt({ iat: (now - 3600e3) / 1000, exp: (now + 20 * day) / 1000 }) };
+  assert.equal(accessShouldRenew({ auth: young }, now), false);
+  // the token's own iat wins over a recent local lastRefreshTime
+  const old = { ...auth, accessToken: jwt({ iat: (now - day - 1000) / 1000, exp: (now + 20 * day) / 1000 }) };
+  assert.equal(accessShouldRenew({ auth: old }, now), true);
+  const waiting = { ...old, ...renewBackoff(old, now) };
+  assert.equal(accessShouldRenew({ auth: waiting }, now + 30e3), false);
+  assert.equal(accessShouldRenew({ auth: waiting }, now + 61e3), true);
+  assert.equal(accessShouldRenew({ auth: { ...waiting, expiresAt: now + 30e3 } }, now + 1000), true, 'expiry beats the wait');
+  assert.equal(renewBackoff(waiting, now).renewRetryAt, now + 120e3);
+});
+
+test('a refresh answer keeps what it leaves out and dates a new refresh token by its claims', () => {
+  const now = Date.UTC(2026, 10, 28);
+  const previous = { accessToken: 'old', refreshToken: 'keep', domain: 'www.workbuddy.cn', refreshExpiresAt: now + 5000, renewFailures: 3, renewRetryAt: now + 1 };
+  const kept = mergeRefreshedAuth(previous, { accessToken: jwt({ iat: now / 1000, exp: now / 1000 + 3600 }) }, now);
+  assert.equal(kept.refreshToken, 'keep');
+  assert.equal(kept.domain, 'www.workbuddy.cn');
+  assert.equal(kept.refreshExpiresAt, now + 5000);
+  assert.equal(kept.expiresAt, now + 3600e3);
+  assert.equal(kept.renewFailures, undefined);
+  assert.equal(kept.renewRetryAt, undefined);
+  const rotated = mergeRefreshedAuth(previous, { accessToken: 'new', refreshToken: jwt({ exp: now / 1000 + 86400 }), expiresIn: 60 }, now);
+  assert.equal(rotated.refreshExpiresAt, now + 86400e3);
+  assert.equal(rotated.expiresAt, now + 60e3);
+  const opaque = mergeRefreshedAuth(previous, { accessToken: 'new', refreshToken: 'opaque' }, now);
+  assert.equal(opaque.refreshExpiresAt, undefined);
 });

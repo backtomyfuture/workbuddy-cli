@@ -9,17 +9,34 @@ import { fileURLToPath } from 'node:url';
 import { runAcpServer } from './acp-server.mjs';
 import { accountDefaultModel, acpModelsFromCatalog } from './catalog.mjs';
 import { applyReasoning, installModelProfiles, parseEffort, resolveEffort } from './effort.mjs';
-import { accessShouldRenew, apiAuthHeaders, apiOrigin, clientUserAgent, enterpriseHost, isApiKeySession, shouldRefreshAccessToken } from './session-auth.mjs';
+import {
+  accessShouldRenew,
+  apiAuthHeaders,
+  apiOrigin,
+  chatClientHeaders,
+  CLIENT_APP_VERSION,
+  clientUserAgent,
+  enterpriseHost,
+  isApiKeySession,
+  mergeRefreshedAuth,
+  renewBackoff,
+  shouldRefreshAccessToken
+} from './session-auth.mjs';
 import {
   conversationHeaders,
   encodeChatBody,
   explainChatError,
   gzipRejected,
+  createSseAccumulator,
+  isBadSignature,
   isChannelRefusal,
   modelsFromProductConfig,
+  parseSseCompletion,
   prepareChat,
   refusalFallbacks,
-  restoreToolNames
+  restoreToolNames,
+  withoutExtraFields,
+  withoutSignatures
 } from './wire.mjs';
 import {
   authFilePath,
@@ -234,6 +251,8 @@ Commands:
   logout                  Revoke session and remove local CLI credentials
   status, whoami          Show current CLI auth and desktop WBIPC status
   models                  Scan available models from server (falls back to static list)
+  usage, credits          Show remaining credits and today's check-in
+  checkin                 Claim today's check-in credits
   sessions                List saved CLI conversations
   continue [prompt]       Continue the most recent conversation in this directory
   resume [id] [prompt]    Resume a conversation by id (or a unique prefix)
@@ -262,6 +281,8 @@ Examples:
   workbuddy login
   workbuddy login --api-key
   workbuddy models
+  workbuddy usage
+  workbuddy checkin
   workbuddy "用Python写一个快速排序"
   workbuddy -c "把刚才的例子改成迭代版本"
   workbuddy resume wb_abc123 "再补上测试"
@@ -305,6 +326,12 @@ function parseArgs(args) {
     args = args.slice(1);
   } else if (first === 'models') {
     command = 'models';
+    args = args.slice(1);
+  } else if (first === 'usage' || first === 'credits') {
+    command = 'usage';
+    args = args.slice(1);
+  } else if (first === 'checkin') {
+    command = 'checkin';
     args = args.slice(1);
   } else if (first === 'sessions') {
     command = 'sessions';
@@ -450,28 +477,15 @@ function readCliSession() {
 
 function writeCliSession(session) {
   fs.mkdirSync(AUTH_DIR, { recursive: true, mode: 0o700 });
-  fs.writeFileSync(AUTH_FILE, JSON.stringify(session, null, 2) + '\n', { mode: 0o600 });
+  const tmp = `${AUTH_FILE}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`;
+  fs.writeFileSync(tmp, JSON.stringify(session, null, 2) + '\n', { mode: 0o600 });
+  fs.renameSync(tmp, AUTH_FILE);
 }
 
 function removeCliSession() {
   if (fs.existsSync(AUTH_FILE)) {
     fs.unlinkSync(AUTH_FILE);
   }
-}
-
-function normalizeToken(raw, fallbackDomain = 'www.workbuddy.cn') {
-  const now = Date.now();
-  const expiresAt = raw.expiresAt || (raw.expiresIn ? now + raw.expiresIn * 1000 : undefined);
-  const refreshExpiresAt = raw.refreshExpiresAt || (raw.refreshExpiresIn ? now + raw.refreshExpiresIn * 1000 : undefined);
-  return {
-    accessToken: raw.accessToken,
-    refreshToken: raw.refreshToken,
-    tokenType: raw.tokenType,
-    domain: raw.domain || fallbackDomain,
-    expiresAt,
-    refreshExpiresAt,
-    lastRefreshTime: now
-  };
 }
 
 function buildDomainHeader(endpoint, auth) {
@@ -627,7 +641,13 @@ async function loginWorkBuddy(options = {}) {
     throw new Error(`获取登录链接失败 (HTTP ${stateRes.status}): ${stateRes.json?.msg || stateRes.text}`);
   }
 
-  const { state, authUrl } = stateRes.json.data;
+  const { state } = stateRes.json.data;
+  // The desktop app opens the page with its own version; under 5.8.0 the page
+  // hides the WeCom (企业微信) sign-in.
+  const pageUrl = new URL(stateRes.json.data.authUrl);
+  pageUrl.searchParams.set('version', CLIENT_APP_VERSION);
+  pageUrl.searchParams.set('loginSessionId', crypto.randomBytes(16).toString('hex'));
+  const authUrl = pageUrl.toString();
   console.error(`请在浏览器中完成 WorkBuddy 登录:\n${authUrl}\n`);
   if (!options.noBrowser) {
     const opened = await openExternalUrl(authUrl);
@@ -648,7 +668,7 @@ async function loginWorkBuddy(options = {}) {
     );
     const body = tokenRes.json;
     if (body?.data?.accessToken) {
-      tokenData = normalizeToken(body.data, buildDomainHeader(endpoint));
+      tokenData = mergeRefreshedAuth({ domain: buildDomainHeader(endpoint) }, body.data);
       break;
     }
     if (body?.code === LOGIN_TOKEN_PENDING_CODE) {
@@ -717,6 +737,42 @@ async function loginWorkBuddy(options = {}) {
 }
 
 let refreshFlight = null;
+const LOCK_FILE = `${AUTH_FILE}.lock`;
+const LOCK_STALE_MS = 30000;
+const LOCK_WAIT_MS = 20000;
+
+// One refresh at a time across processes (a terminal chat and T3's ACP
+// server share auth.json): spending a refresh token twice signs one out.
+async function withAuthLock(fn) {
+  fs.mkdirSync(AUTH_DIR, { recursive: true, mode: 0o700 });
+  const deadline = Date.now() + LOCK_WAIT_MS;
+  let fd = null;
+  while (fd === null) {
+    try {
+      fd = fs.openSync(LOCK_FILE, 'wx', 0o600);
+    } catch (err) {
+      if (err.code !== 'EEXIST') throw err;
+      try {
+        if (Date.now() - fs.statSync(LOCK_FILE).mtimeMs > LOCK_STALE_MS) fs.unlinkSync(LOCK_FILE);
+      } catch {}
+      if (Date.now() > deadline) throw new Error(`等待其他 workbuddy 进程刷新登录态超时 (${LOCK_FILE})`);
+      await sleep(100);
+    }
+  }
+  try {
+    return await fn();
+  } finally {
+    fs.closeSync(fd);
+    try {
+      fs.unlinkSync(LOCK_FILE);
+    } catch {}
+  }
+}
+
+function usableAccess(session) {
+  return Boolean(session?.auth?.accessToken)
+    && (!session.auth.expiresAt || Date.now() < session.auth.expiresAt - 60000);
+}
 
 async function refreshCliSessionOnce(session) {
   const endpoint = apiOrigin(session);
@@ -742,9 +798,12 @@ async function refreshCliSessionOnce(session) {
   const updated = {
     ...session,
     endpoint,
-    auth: normalizeToken(res.json.data, session.auth?.domain || buildDomainHeader(endpoint)),
+    auth: mergeRefreshedAuth(session.auth, res.json.data),
     updatedAt: Date.now()
   };
+  // A refresh that hands back a token still due (the same one, say) waits
+  // like a failed one, or every request would refresh again.
+  if (usableAccess(updated) && accessShouldRenew(updated)) Object.assign(updated.auth, renewBackoff(session.auth));
   writeCliSession(updated);
   return updated;
 }
@@ -754,15 +813,18 @@ async function refreshCliSession(session) {
     throw new Error('API 密钥不会自动续期。请到密钥页核对后重新运行 "workbuddy login --api-key"');
   }
   if (!refreshFlight) {
-    const flight = (async () => {
+    const flight = withAuthLock(async () => {
+      // Another process may have refreshed while this one waited.
       const latest = readCliSession() || session;
-      const stillCurrent = latest.auth?.accessToken
-        && latest.auth.accessToken !== session.auth?.accessToken
-        && latest.auth.expiresAt
-        && Date.now() < latest.auth.expiresAt - 60000;
-      if (stillCurrent) return latest;
-      return refreshCliSessionOnce(latest.auth?.refreshToken ? latest : session);
-    })().finally(() => {
+      if (latest.auth?.accessToken !== session.auth?.accessToken && usableAccess(latest)) return latest;
+      try {
+        return await refreshCliSessionOnce(latest.auth?.refreshToken ? latest : session);
+      } catch (err) {
+        const after = readCliSession();
+        if (after?.auth?.accessToken && after.auth.accessToken !== latest.auth?.accessToken && usableAccess(after)) return after;
+        throw err;
+      }
+    }).finally(() => {
       if (refreshFlight === flight) refreshFlight = null;
     });
     refreshFlight = flight;
@@ -770,13 +832,23 @@ async function refreshCliSession(session) {
   return refreshFlight;
 }
 
+// An early refresh that fails keeps the current token and waits before the
+// next try, so every command does not pay for a failing refresh.
 async function withFreshSession(session) {
   if (!accessShouldRenew(session)) return session;
   try {
     return await refreshCliSession(session);
   } catch (err) {
-    if (session.auth?.expiresAt && Date.now() < session.auth.expiresAt - 60000) return session;
-    throw err;
+    if (!usableAccess(session)) throw err;
+    return withAuthLock(async () => {
+      const latest = readCliSession();
+      if (latest?.auth?.accessToken !== session.auth.accessToken) return latest?.auth?.accessToken ? latest : session;
+      // Callers that failed together count as one failure.
+      if (latest.auth.renewRetryAt > Date.now()) return latest;
+      const backedOff = { ...latest, auth: { ...latest.auth, ...renewBackoff(latest.auth) } };
+      writeCliSession(backedOff);
+      return backedOff;
+    });
   }
 }
 
@@ -810,103 +882,6 @@ async function logoutWorkBuddy() {
 
   removeCliSession();
   return { hadSession: true, serverRevoked };
-}
-
-function createSseAccumulator(onDelta, onReasoning) {
-  let text = '';
-  let reasoning = '';
-  let raw = '';
-  const toolCalls = new Map();
-
-  const absorbMessage = message => {
-    if (!message) return;
-    if (message.content) {
-      text += message.content;
-      onDelta?.(message.content);
-    }
-    const thought = typeof message.reasoning_content === 'string' && message.reasoning_content
-      ? message.reasoning_content
-      : typeof message.reasoning === 'string' ? message.reasoning : '';
-    if (thought) {
-      reasoning += thought;
-      onReasoning?.(thought);
-    }
-    for (const call of message.tool_calls || []) {
-      const idx = call.index ?? toolCalls.size;
-      toolCalls.set(idx, {
-        id: call.id || `call_${idx}`,
-        name: call.function?.name || '',
-        arguments: call.function?.arguments || ''
-      });
-    }
-  };
-
-  return {
-    pushLine(line) {
-      raw += `${line}\n`;
-      const trimmed = line.trim();
-      if (!trimmed.startsWith('data:')) return;
-      const dataStr = trimmed.slice(5).trim();
-      if (!dataStr || dataStr === '[DONE]') return;
-      let parsed;
-      try {
-        parsed = JSON.parse(dataStr);
-      } catch {
-        return;
-      }
-      if (parsed.error) {
-        const message = parsed.error.message || parsed.error.msg || JSON.stringify(parsed.error);
-        throw new Error(message);
-      }
-      const choice = parsed.choices?.[0];
-      const delta = choice?.delta;
-      if (delta?.content) {
-        text += delta.content;
-        onDelta?.(delta.content);
-      }
-      const thought = typeof delta?.reasoning_content === 'string' && delta.reasoning_content
-        ? delta.reasoning_content
-        : typeof delta?.reasoning === 'string' ? delta.reasoning : '';
-      if (thought) {
-        reasoning += thought;
-        onReasoning?.(thought);
-      }
-      for (const call of delta?.tool_calls || []) {
-        const idx = call.index ?? 0;
-        const current = toolCalls.get(idx) || { id: '', name: '', arguments: '' };
-        if (call.id) current.id = call.id;
-        if (call.function?.name) current.name += call.function.name;
-        if (call.function?.arguments) current.arguments += call.function.arguments;
-        toolCalls.set(idx, current);
-      }
-      if (!delta && choice?.message) absorbMessage(choice.message);
-    },
-    finish() {
-      if (!text && toolCalls.size === 0) {
-        const body = raw.trim();
-        if (body.startsWith('{')) {
-          try {
-            const parsed = JSON.parse(body);
-            absorbMessage(parsed.choices?.[0]?.message);
-          } catch {}
-        }
-      }
-      return {
-        text,
-        reasoning,
-        toolCalls: [...toolCalls.values()].filter(call => call.name).map((call, index) => ({
-          ...call,
-          id: call.id || `call_${index}`
-        }))
-      };
-    }
-  };
-}
-
-function parseSseCompletion(raw) {
-  const acc = createSseAccumulator();
-  for (const line of String(raw || '').split(/\n/)) acc.pushLine(line);
-  return acc.finish();
 }
 
 async function readSseResponse(res, onDelta, onReasoning) {
@@ -957,7 +932,10 @@ function mockComplete({ messages, signal, onDelta }) {
   return Promise.resolve({ text, reasoning: '', toolCalls: [] });
 }
 
-async function fetchDirectApi(session, method, apiPath, body) {
+// bareRefresh: whether a 401 without invalid_token spends the refresh token.
+// The billing meter answers a bare 401 to an accepted sign-in (a check-in
+// only the desktop app may do), so it refreshes only on invalid_token.
+async function fetchDirectApi(session, method, apiPath, body, { envelope = false, bareRefresh = true } = {}) {
   let activeSession = await withFreshSession(session);
 
   const sendOnce = async s => {
@@ -976,16 +954,174 @@ async function fetchDirectApi(session, method, apiPath, body) {
     !isApiKeySession(activeSession)
     && activeSession.auth?.refreshToken
     && shouldRefreshAccessToken(res.status, res.wwwAuthenticate, res.text)
+    && (bareRefresh || /invalid_token/i.test(res.wwwAuthenticate))
   ) {
     activeSession = await refreshCliSession(activeSession);
     res = await sendOnce(activeSession);
   }
 
   if (!res.ok) {
-    throw new Error(`HTTP ${res.status}: ${res.json?.msg || res.json?.message || res.text}`);
+    const err = new Error(explainChatError(res.status, res.text));
+    err.status = res.status;
+    err.code = Number(res.json?.code) || 0;
+    throw err;
   }
 
+  if (envelope) {
+    if (!res.json || typeof res.json !== 'object') throw new Error(`无法解析的响应: ${res.text.slice(0, 120)}`);
+    return res.json;
+  }
   return res.json?.data ?? res.json;
+}
+
+// The billing meter answers {code, msg, data}; a non-zero code is an error.
+async function meter(session, apiPath) {
+  const body = await fetchDirectApi(session, 'POST', apiPath, {}, { envelope: true, bareRefresh: false });
+  const code = Number(body.code) || 0;
+  if (code) throw Object.assign(new Error(explainChatError(200, JSON.stringify(body))), { code });
+  return body.data ?? null;
+}
+
+function meterSession() {
+  const session = readCliSession();
+  if (!session?.auth?.accessToken) throw new Error('未登录。请先运行 "workbuddy login"');
+  if (isApiKeySession(session)) throw new Error('API 密钥登录读不到积分，也不能签到。请用 "workbuddy login" 浏览器登录');
+  return session;
+}
+
+function credits(value) {
+  const n = Number(value);
+  if (!Number.isFinite(n)) return '0';
+  return Number.isInteger(n) ? String(n) : n.toFixed(2).replace(/0+$/, '').replace(/\.$/, '');
+}
+
+async function readUsage() {
+  const session = meterSession();
+  if (session.account?.enterpriseId) {
+    const u = await meter(session, '/billing/meter/get-enterprise-user-usage');
+    const used = Number(u?.credit) || 0;
+    const limit = Number(u?.limitNum) || 0;
+    return {
+      enterprise: true,
+      used,
+      limit,
+      remaining: Math.max(0, limit - used),
+      resetsAt: u?.cycleResetTime || null
+    };
+  }
+  const sum = await meter(session, '/billing/meter/get-user-resource-summary');
+  const hasTotal = item => item?.CycleTotalCapacity != null && item.CycleTotalCapacity !== '';
+  const total = item => Number(item?.CycleTotalCapacity) || 0;
+  const row = (item, kind, name) => ({
+    kind,
+    name,
+    used: Number(item.CycleUsedCapacity) || 0,
+    total: total(item),
+    remain: Number(item.CycleRemainCapacity) || 0
+  });
+  // CreditGroups name the kinds as the desktop's usage panel does; an older
+  // summary lists only Packages. A package with no total is a prepaid balance.
+  const packages = Array.isArray(sum?.Packages) ? sum.Packages : [];
+  let groups = (Array.isArray(sum?.CreditGroups) ? sum.CreditGroups : [])
+    .filter(group => total(group) > 0)
+    .map(group => row(group, group.Kind, group.Name || group.Kind));
+  if (!groups.length) {
+    groups = packages.filter(item => total(item) > 0).map(item => row(item, 'package', `积分包 ${item.PackageCode || ''}`.trim()));
+  }
+  const prepaid = packages.filter(item => !hasTotal(item) && item?.CycleRemainCapacity != null && item.CycleRemainCapacity !== '');
+  if (prepaid.length) {
+    groups.push({
+      kind: 'prepaid',
+      name: '预付积分',
+      used: 0,
+      total: 0,
+      remain: prepaid.reduce((n, item) => n + (Number(item.CycleRemainCapacity) || 0), 0)
+    });
+  }
+  let checkin = null;
+  try {
+    checkin = await meter(session, '/v2/billing/meter/checkin-activity-status');
+  } catch {}
+  return {
+    plan: sum?.SubscriptionPackageName || (sum?.IsPaidUser ? 'Pro' : '免费版'),
+    remaining: sum?.TotalCredits != null && sum.TotalCredits !== '' ? Number(sum.TotalCredits) || 0 : groups.reduce((n, group) => n + group.remain, 0),
+    groups,
+    checkin: checkin ? {
+      active: Boolean(checkin.active),
+      checkedIn: Boolean(checkin.today_checked_in ?? checkin.todayCheckedIn),
+      dailyCredit: Number(checkin.daily_credit) || 0,
+      streakDays: Number(checkin.streak_days) || 0
+    } : null
+  };
+}
+
+function printUsage(usage) {
+  if (usage.enterprise) {
+    console.log(`企业账号积分: 已用 ${credits(usage.used)} / ${credits(usage.limit)}，剩 ${credits(usage.remaining)}`);
+    if (usage.resetsAt) console.log(`本周期重置: ${usage.resetsAt}`);
+    return;
+  }
+  console.log(`套餐: ${usage.plan}`);
+  console.log(`剩余积分: ${credits(usage.remaining)}`);
+  for (const group of usage.groups) {
+    console.log(group.total
+      ? `  ${group.name}: 已用 ${credits(group.used)} / ${credits(group.total)}，剩 ${credits(group.remain)}`
+      : `  ${group.name}: 剩 ${credits(group.remain)}`);
+  }
+  const c = usage.checkin;
+  if (c?.active) {
+    console.log(c.checkedIn
+      ? `每日签到: 今天已签到，连续 ${c.streakDays} 天`
+      : `每日签到: 今天还没签到（可领 ${credits(c.dailyCredit)} 积分），运行 "workbuddy checkin"`);
+  }
+}
+
+// The daily check-in claims the day's credits, as the desktop app's button
+// does. Codes: 1001 already done, 1002 not eligible, 1003 activity closed.
+async function dailyCheckin() {
+  const session = meterSession();
+  const outcome = err => {
+    if (err?.code === 1001) return { outcome: 'done' };
+    if (err?.code === 1002) return { outcome: 'ineligible', message: err.message };
+    if (err?.code === 1003) return { outcome: 'inactive', message: err.message };
+    throw err;
+  };
+  // A bare 401 from the claim with a sign-in the summary still accepts means
+  // this check-in takes the desktop app; otherwise the sign-in itself failed.
+  const claimRefused = async err => {
+    if (err?.status !== 401) return outcome(err);
+    await meter(session, '/billing/meter/get-user-resource-summary');
+    return { outcome: 'ineligible', message: '这次签到只能在 WorkBuddy 桌面端完成' };
+  };
+  let status;
+  try {
+    status = await meter(session, '/v2/billing/meter/checkin-activity-status');
+  } catch (err) {
+    return outcome(err);
+  }
+  if (!status?.active) return { outcome: 'inactive' };
+  if (status.today_checked_in ?? status.todayCheckedIn) {
+    return { outcome: 'done', credit: Number(status.today_credit ?? status.daily_credit) || undefined, streak: Number(status.streak_days) || undefined };
+  }
+  try {
+    const got = await meter(session, '/v2/billing/meter/daily-checkin');
+    return {
+      outcome: 'claimed',
+      credit: Number(got?.credit) || undefined,
+      streak: Number(got?.streak_days) || undefined,
+      message: got?.message ? String(got.message) : undefined
+    };
+  } catch (err) {
+    return claimRefused(err);
+  }
+}
+
+function printCheckin(result) {
+  const streak = result.streak ? `，连续 ${result.streak} 天` : '';
+  if (result.outcome === 'claimed') console.log(`签到成功${result.credit ? `，获得 ${credits(result.credit)} 积分` : ''}${streak}`);
+  else if (result.outcome === 'done') console.log(`今天已经签到过了${streak}`);
+  else if (result.outcome === 'inactive') console.log(`当前没有签到活动${result.message ? `: ${result.message}` : ''}`);
+  else console.log(`这个账号不能签到${result.message ? `: ${result.message}` : ''}`);
 }
 
 async function fetchIpcApi(method, apiPath, body) {
@@ -1191,6 +1327,9 @@ function chatPayload(userPrompt, options = {}) {
         if (typeof message.reasoning === 'string' && message.reasoning) next.reasoning = message.reasoning;
         if (typeof message.reasoning_content === 'string' && message.reasoning_content) next.reasoning_content = message.reasoning_content;
         if (Array.isArray(message.reasoning_details)) next.reasoning_details = message.reasoning_details;
+        if (message.role === 'assistant' && message.extra_fields && typeof message.extra_fields === 'object') {
+          next.extra_fields = message.extra_fields;
+        }
         return next;
       })
     : [];
@@ -1262,7 +1401,8 @@ async function callWorkBuddyDirect(session, userPrompt, options = {}) {
     const endpoint = apiOrigin(s);
     const headers = {
       'Content-Type': 'application/json',
-      ...apiAuthHeaders(s, { accept: 'text/event-stream' }),
+      ...apiAuthHeaders(s, { accept: 'application/json' }),
+      ...chatClientHeaders(),
       ...conversationHeaders({
         sessionId: options.sessionId,
         messages: payload.messages,
@@ -1306,9 +1446,12 @@ async function callWorkBuddyDirect(session, userPrompt, options = {}) {
   };
 
   let res = null;
+  let unsigned = false;
+  let plain = false;
+  const pack = payload => (plain ? { body: JSON.stringify(payload), encoding: null } : encodeChatBody(payload));
   for (let i = 0; i < bodies.length; i += 1) {
-    const payload = bodies[i];
-    let packed = encodeChatBody(payload);
+    let payload = unsigned ? (withoutExtraFields(bodies[i]) || bodies[i]) : bodies[i];
+    let packed = pack(payload);
     res = await sendRequest(activeSession, payload, packed);
     if (
       !refreshed
@@ -1320,9 +1463,16 @@ async function callWorkBuddyDirect(session, userPrompt, options = {}) {
       refreshed = true;
       res = await sendRequest(activeSession, payload, packed);
     }
-    if (gzipRejected(res.status, res.raw)) {
-      packed = { body: JSON.stringify(payload), encoding: null };
+    if (packed.encoding && gzipRejected(res.status, res.raw)) {
+      plain = true;
+      packed = pack(payload);
       res = await sendRequest(activeSession, payload, packed);
+    }
+    // A thinking signature it will not take: send the turn again unsigned.
+    if (!unsigned && isBadSignature(res.raw) && withoutExtraFields(payload)) {
+      unsigned = true;
+      payload = withoutExtraFields(payload);
+      res = await sendRequest(activeSession, payload, pack(payload));
     }
     if (res.status < 400) break;
     if (!isChannelRefusal(res.raw) || i === bodies.length - 1) break;
@@ -1332,6 +1482,7 @@ async function callWorkBuddyDirect(session, userPrompt, options = {}) {
     throw new Error(explainChatError(res?.status || 0, res?.raw || ''));
   }
 
+  if (unsigned) res.completion.signaturesDropped = true;
   return restoreToolNames(res.completion, names);
 }
 
@@ -1480,7 +1631,12 @@ async function callWorkBuddy(userPrompt, options = {}) {
           }
 
           const raw = Buffer.from(f.result.body_b64, 'base64').toString('utf8');
-          const completion = parseSseCompletion(raw);
+          let completion;
+          try {
+            completion = parseSseCompletion(raw);
+          } catch (err) {
+            return finish(reject, err);
+          }
           if (completion.text) options.onDelta?.(completion.text);
           if (completion.reasoning) options.onReasoning?.(completion.reasoning);
           finish(resolve, completion);
@@ -1494,12 +1650,20 @@ async function callWorkBuddy(userPrompt, options = {}) {
   });
 
   let lastError = null;
+  let unsigned = false;
   for (let i = 0; i < bodies.length; i += 1) {
+    const payload = unsigned ? (withoutExtraFields(bodies[i]) || bodies[i]) : bodies[i];
     try {
-      const completion = await postOne(bodies[i]);
+      const completion = await postOne(payload);
+      if (unsigned) completion.signaturesDropped = true;
       return restoreToolNames(completion, names);
     } catch (err) {
       lastError = err;
+      if (!unsigned && err?.name !== 'AbortError' && isBadSignature(err.raw) && withoutExtraFields(payload)) {
+        unsigned = true;
+        i -= 1;
+        continue;
+      }
       if (err?.name === 'AbortError' || !isChannelRefusal(err.raw || err.message) || i === bodies.length - 1) throw err;
     }
   }
@@ -1625,6 +1789,20 @@ async function main() {
         console.error(`扫描服务端模型失败 (${err.message})，回退到内置清单：\n`);
         showModels();
       }
+      process.exit(1);
+    }
+    return;
+  }
+
+  if (args.command === 'usage' || args.command === 'checkin') {
+    try {
+      const result = args.command === 'usage' ? await readUsage() : await dailyCheckin();
+      if (args.asJson) console.log(JSON.stringify({ ok: true, data: result }, null, 2));
+      else if (args.command === 'usage') printUsage(result);
+      else printCheckin(result);
+    } catch (err) {
+      if (args.asJson) console.error(JSON.stringify({ ok: false, error: err.message }, null, 2));
+      else console.error(`Error: ${err.message}`);
       process.exit(1);
     }
     return;
@@ -1765,6 +1943,7 @@ async function main() {
     });
     const assistant = { role: 'assistant', content: result.text || '' };
     if (result.reasoning) assistant.reasoning = result.reasoning;
+    if (result.extraFields) assistant.extra_fields = result.extraFields;
     const saved = saveSession({
       id: sessionId,
       cwd: stored?.cwd || process.cwd(),
@@ -1775,7 +1954,7 @@ async function main() {
       createdAt: stored?.createdAt || Date.now(),
       updatedAt: Date.now(),
       messages: [
-        ...messages,
+        ...(result.signaturesDropped ? withoutSignatures(messages) : messages),
         assistant
       ]
     });

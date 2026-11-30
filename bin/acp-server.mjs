@@ -14,6 +14,7 @@ import {
   loadSession,
   saveSession
 } from './sessions.mjs';
+import { withoutSignatures } from './wire.mjs';
 import { collectRoots, pathWithinRoots, requestedWorkspace, workspaceBrief, workspaceInfo } from './workspace.mjs';
 
 const TOOLS = [
@@ -482,6 +483,7 @@ export async function runAcpServer(deps) {
           });
         }
       });
+      if (result.signaturesDropped) session.messages = withoutSignatures(session.messages);
       const toolCalls = result.toolCalls || [];
       if (!toolCalls.length) {
         const text = result.text || streamed;
@@ -493,6 +495,7 @@ export async function runAcpServer(deps) {
         }
         const done = { role: 'assistant', content: text };
         if (result.reasoning) done.reasoning = result.reasoning;
+        if (result.extraFields) done.extra_fields = result.extraFields;
         session.messages.push(done);
         session.updatedAt = Date.now();
         saveSession(session);
@@ -509,6 +512,7 @@ export async function runAcpServer(deps) {
         }))
       };
       if (result.reasoning) called.reasoning = result.reasoning;
+      if (result.extraFields) called.extra_fields = result.extraFields;
       session.messages.push(called);
       for (const call of toolCalls) {
         let toolText = '';
